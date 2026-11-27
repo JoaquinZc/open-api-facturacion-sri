@@ -18,6 +18,9 @@ interface EmisorCertificado {
   certificado_p12: Buffer | null;
 }
 
+/** El emisor no tiene un `.p12` que se pueda leer (nunca subido o perdido). */
+export class SinCertificadoError extends Error {}
+
 /**
  * Servicio para firmar documentos XML con firma digital XAdES-BES
  * compatible con los requerimientos del SRI Ecuador.
@@ -280,6 +283,59 @@ export class XmlSignerService implements OnModuleInit {
   }
 
   /**
+   * Lee el `.p12` y la contraseña descifrada del emisor. Única puerta al
+   * certificado guardado: la usan la firma XML y la firma de huellas.
+   * Quien la llame no debe registrar ni devolver la contraseña.
+   */
+  async readEmisorP12(
+    ruc: string,
+  ): Promise<{ p12Buffer: Buffer; password: string }> {
+    // Get certificate info from database
+    const emisor = await this.db.queryOne<EmisorCertificado>(
+      `SELECT certificado_nombre, certificado_password_encrypted, certificado_p12
+       FROM emisores
+       WHERE ruc = $1 AND estado = 'ACTIVO'`,
+      [ruc],
+    );
+
+    if (
+      !emisor ||
+      (!emisor.certificado_p12 && !emisor.certificado_nombre) ||
+      !emisor.certificado_password_encrypted
+    ) {
+      throw new SinCertificadoError(
+        `El emisor con RUC ${ruc} no tiene certificado configurado. Por favor suba un certificado P12.`,
+      );
+    }
+
+    // Decrypt password
+    const password = await this.decryptPassword(
+      emisor.certificado_password_encrypted,
+    );
+
+    // El P12 se lee de la base, que es donde `upload-cert` guarda el binario.
+    // El disco del contenedor no sirve de fuente: el servicio no tiene volumen
+    // y cada despliegue borra `CERTS_DIR` — firmar desde ahí fallaba con «no
+    // existe en el servidor» tras cada push. El disco queda solo para filas
+    // viejas que tengan el nombre pero no el binario.
+    let p12Buffer: Buffer;
+    if (emisor.certificado_p12 && emisor.certificado_p12.length > 0) {
+      p12Buffer = emisor.certificado_p12;
+    } else {
+      const certPath = join(this.getCertsDir(), emisor.certificado_nombre);
+      if (!existsSync(certPath)) {
+        throw new SinCertificadoError(
+          `El archivo de certificado ${emisor.certificado_nombre} no existe en el servidor. ` +
+            'Vuelva a subir el certificado P12 del emisor.',
+        );
+      }
+      p12Buffer = readFileSync(certPath);
+    }
+
+    return { p12Buffer, password };
+  }
+
+  /**
    * Load certificate for a specific emisor from database
    * Returns cached version if available
    */
@@ -303,47 +359,7 @@ export class XmlSignerService implements OnModuleInit {
 
     this.logger.log(`Cargando certificado desde BD para emisor RUC: ${ruc}`);
 
-    // Get certificate info from database
-    const emisor = await this.db.queryOne<EmisorCertificado>(
-      `SELECT certificado_nombre, certificado_password_encrypted, certificado_p12
-       FROM emisores
-       WHERE ruc = $1 AND estado = 'ACTIVO'`,
-      [ruc],
-    );
-
-    if (
-      !emisor ||
-      (!emisor.certificado_p12 && !emisor.certificado_nombre) ||
-      !emisor.certificado_password_encrypted
-    ) {
-      throw new Error(
-        `El emisor con RUC ${ruc} no tiene certificado configurado. Por favor suba un certificado P12.`,
-      );
-    }
-
-    // Decrypt password
-    const password = await this.decryptPassword(
-      emisor.certificado_password_encrypted,
-    );
-
-    // El P12 se lee de la base, que es donde `upload-cert` guarda el binario.
-    // El disco del contenedor no sirve de fuente: el servicio no tiene volumen
-    // y cada despliegue borra `CERTS_DIR` — firmar desde ahí fallaba con «no
-    // existe en el servidor» tras cada push. El disco queda solo para filas
-    // viejas que tengan el nombre pero no el binario.
-    let p12Buffer: Buffer;
-    if (emisor.certificado_p12 && emisor.certificado_p12.length > 0) {
-      p12Buffer = emisor.certificado_p12;
-    } else {
-      const certPath = join(this.getCertsDir(), emisor.certificado_nombre);
-      if (!existsSync(certPath)) {
-        throw new Error(
-          `El archivo de certificado ${emisor.certificado_nombre} no existe en el servidor. ` +
-            'Vuelva a subir el certificado P12 del emisor.',
-        );
-      }
-      p12Buffer = readFileSync(certPath);
-    }
+    const { p12Buffer, password } = await this.readEmisorP12(ruc);
 
     // Process P12 certificate
     const p12Der = forge.util.createBuffer(p12Buffer.toString('binary'));
